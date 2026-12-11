@@ -53,13 +53,21 @@ def _merge_attn_states_torch(
     out_se = prefix_se + suffix_se
     both_empty = max_lse == float("-inf")
 
+    prefix_empty = (prefix_lse == float("-inf")).transpose(0, 1).unsqueeze(-1)
+    suffix_empty = (suffix_lse == float("-inf")).transpose(0, 1).unsqueeze(-1)
     prefix_scale = (prefix_se / out_se).transpose(0, 1).unsqueeze(-1)
     suffix_scale = (suffix_se / out_se).transpose(0, 1).unsqueeze(-1)
-    merged = (
-        prefix_output[:prefill_tokens_with_context].float() * prefix_scale
-        + suffix_output[:prefill_tokens_with_context].float() * suffix_scale
+    prefix_part = torch.where(
+        prefix_empty,
+        0.0,
+        prefix_output[:prefill_tokens_with_context].float() * prefix_scale,
     )
-    merged.masked_fill_(both_empty.transpose(0, 1).unsqueeze(-1), 0.0)
+    suffix_part = torch.where(
+        suffix_empty,
+        0.0,
+        suffix_output[:prefill_tokens_with_context].float() * suffix_scale,
+    )
+    merged = prefix_part + suffix_part
     output[:prefill_tokens_with_context].copy_(merged.to(output.dtype))
 
     if output_lse is not None:

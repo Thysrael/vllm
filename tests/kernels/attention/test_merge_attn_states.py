@@ -11,6 +11,7 @@ from vllm._custom_ops import (
     scaled_fp8_quant,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.merge_attn_states import _merge_attn_states_torch
 from vllm.v1.attention.ops.triton_merge_attn_states import (
     merge_attn_states as merge_attn_states_triton,
 )
@@ -84,31 +85,91 @@ all_case_info: list[tuple] = []
 
 
 @pytest.mark.parametrize(
-    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
+    "merge_fn",
+    [merge_attn_states_native, merge_attn_states_triton, _merge_attn_states_torch],
 )
 @pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
 def test_merge_attn_states_both_empty(merge_fn, output_dtype) -> None:
-    """When a token is empty on both sides (both LSE -inf), the 0/0 softmax
-    scales must not surface as NaN in the merged output."""
+    """Emit zeros when both sides have -inf LSE and NaN scratch outputs."""
     num_tokens, num_heads, head_size = 6, 8, 128
-    prefix_output = torch.zeros(
+    prefix_output = torch.randn(
         num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
     )
     prefix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
-    suffix_output = torch.zeros(
+    suffix_output = torch.randn(
         num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
     )
     suffix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
 
-    # Tokens 2 and 3 are empty on both sides.
+    # Tokens 2 and 3 are empty on both sides with uninitialized scratch outputs.
     empty = slice(2, 4)
+    prefix_output[empty] = float("nan")
+    suffix_output[empty] = float("nan")
     prefix_lse[:, empty] = float("-inf")
     suffix_lse[:, empty] = float("-inf")
 
-    output = torch.empty_like(prefix_output)
-    merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
+    output = torch.full_like(prefix_output, float("nan"))
+    output_lse = torch.empty_like(prefix_lse)
+    merge_fn(
+        output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse=output_lse,
+    )
 
     assert not output.isnan().any()
+    assert torch.equal(output[empty], torch.zeros_like(output[empty]))
+    assert torch.all(output_lse[:, empty] == float("-inf"))
+
+
+@pytest.mark.parametrize(
+    "merge_fn",
+    [merge_attn_states_native, merge_attn_states_triton, _merge_attn_states_torch],
+)
+@pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
+def test_merge_attn_states_one_side_empty(merge_fn, output_dtype) -> None:
+    """Preserve the valid side when the other has +/-inf LSE and NaN scratch."""
+    num_tokens, num_heads, head_size = 4, 8, 128
+    prefix_output = torch.randn(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+    )
+    prefix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
+    suffix_output = torch.randn(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+    )
+    suffix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
+
+    # Token 1: empty prefix (-inf and FA2 +inf) with uninitialized NaN output.
+    prefix_output[1] = float("nan")
+    prefix_lse[:, 1] = float("-inf")
+    prefix_lse[0, 1] = float("inf")
+
+    # Token 2: empty suffix (-inf and FA2 +inf) with uninitialized NaN output.
+    suffix_output[2] = float("nan")
+    suffix_lse[:, 2] = float("-inf")
+    suffix_lse[0, 2] = float("inf")
+
+    expected_suffix_lse = suffix_lse[:, 1].clone()
+    expected_prefix_lse = prefix_lse[:, 2].clone()
+
+    output = torch.empty_like(prefix_output)
+    output_lse = torch.empty_like(prefix_lse)
+    merge_fn(
+        output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse=output_lse,
+    )
+
+    assert not output.isnan().any()
+    torch.testing.assert_close(output[1], suffix_output[1])
+    torch.testing.assert_close(output[2], prefix_output[2])
+    torch.testing.assert_close(output_lse[:, 1], expected_suffix_lse)
+    torch.testing.assert_close(output_lse[:, 2], expected_prefix_lse)
 
 
 def generate_markdown_table():

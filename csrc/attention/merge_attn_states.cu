@@ -100,43 +100,18 @@ __global__ void merge_attn_states_kernel(
                            token_idx * prefix_lse_token_stride];
   float s_lse = suffix_lse[head_idx * suffix_lse_head_stride +
                            token_idx * suffix_lse_token_stride];
-  p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
-  s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
+  const bool p_empty = std::isinf(p_lse);
+  const bool s_empty = std::isinf(s_lse);
+  p_lse = p_empty ? -std::numeric_limits<float>::infinity() : p_lse;
+  s_lse = s_empty ? -std::numeric_limits<float>::infinity() : s_lse;
 
   const float max_lse = fmaxf(p_lse, s_lse);
 
-  /* In certain edge cases, MLA can produce p_lse = s_lse = -inf;
-     continuing the pipeline then yields NaN. Root cause: with chunked prefill
-     a batch may be split into two chunks; if a request in that batch has no
-     prefix hit, every LSE entry for that request's position is -inf, and at
-     this moment we merge cross-attention at first. For now we simply emit
-     prefix_output (expected to be all zeros) and prefix_lse (-inf) to fix
-     this problem.
-  */
-  if (std::isinf(max_lse)) {
+  if (p_empty && s_empty) {
     if (pack_offset < head_size) {
-      input_pack_t p_out_pack = reinterpret_cast<const input_pack_t*>(
-          prefix_head_ptr)[pack_offset / pack_size];
-
-      if constexpr (USE_FP8_OUTPUT) {
-        // Convert prefix values to FP8 (since -inf means no data,
-        // prefix_output is expected to be zeros)
-        output_t o_out_pack[pack_size];
-        float val[pack_size];
-#pragma unroll
-        for (uint i = 0; i < pack_size; ++i) {
-          val[i] =
-              vllm::to_float(reinterpret_cast<const scalar_t*>(&p_out_pack)[i]);
-        }
-        vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
-            o_out_pack, val, fp8_scale_inv);
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] =
-            *reinterpret_cast<output_pack_t*>(o_out_pack);
-      } else {
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] = p_out_pack;
-      }
+      output_pack_t zero_pack{};
+      reinterpret_cast<output_pack_t*>(
+          output_head_ptr)[pack_offset / pack_size] = zero_pack;
     }
     // We only need to write to output_lse once per head.
     if (output_lse != nullptr && pack_idx == 0) {
@@ -146,19 +121,23 @@ __global__ void merge_attn_states_kernel(
     return;
   }
 
-  p_lse = p_lse - max_lse;
-  s_lse = s_lse - max_lse;
-  const float p_se = expf(p_lse);
-  const float s_se = expf(s_lse);
+  const float p_se = p_empty ? 0.0f : expf(p_lse - max_lse);
+  const float s_se = s_empty ? 0.0f : expf(s_lse - max_lse);
   const float out_se = p_se + s_se;
   const float p_scale = p_se / out_se;
   const float s_scale = s_se / out_se;
 
   if (pack_offset < head_size) {
-    input_pack_t p_out_pack = reinterpret_cast<const input_pack_t*>(
-        prefix_head_ptr)[pack_offset / pack_size];
-    input_pack_t s_out_pack = reinterpret_cast<const input_pack_t*>(
-        suffix_head_ptr)[pack_offset / pack_size];
+    input_pack_t p_out_pack{};
+    if (!p_empty) {
+      p_out_pack = reinterpret_cast<const input_pack_t*>(
+          prefix_head_ptr)[pack_offset / pack_size];
+    }
+    input_pack_t s_out_pack{};
+    if (!s_empty) {
+      s_out_pack = reinterpret_cast<const input_pack_t*>(
+          suffix_head_ptr)[pack_offset / pack_size];
+    }
 
     // Compute merged values in float32
     float o_out_f[pack_size];

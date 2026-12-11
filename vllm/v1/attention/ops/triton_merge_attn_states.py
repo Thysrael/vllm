@@ -162,6 +162,8 @@ def merge_attn_states_kernel(
     # of undefined-behavior/FA2-case, so I think this a safe assumption.
     p_lse = float("-inf") if p_lse == float("inf") else p_lse
     s_lse = float("-inf") if s_lse == float("inf") else s_lse
+    p_empty = p_lse == float("-inf")
+    s_empty = s_lse == float("-inf")
 
     max_lse = tl.maximum(p_lse, s_lse)
     p_lse = p_lse - max_lse
@@ -188,25 +190,24 @@ def merge_attn_states_kernel(
         + token_idx * num_heads * prefix_head_stride
         + head_idx * prefix_head_stride
         + head_arange,
-        mask=head_mask,
+        mask=head_mask & (~p_empty),
+        other=0.0,
     )
     s_out = tl.load(
         suffix_output
         + token_idx * num_heads * prefix_head_stride
         + head_idx * prefix_head_stride
         + head_arange,
-        mask=head_mask,
+        mask=head_mask & (~s_empty),
+        other=0.0,
     )
 
     # NOTE(woosuk): Be careful with the numerical stability.
     # We should compute the scale first, and then multiply it with the output.
     # Do not multiply the output with tl.exp(p_lse) or tl.exp(s_lse) directly.
-    p_scale = p_se / out_se
-    s_scale = s_se / out_se
+    p_scale = tl.where(p_empty, 0.0, p_se / out_se)
+    s_scale = tl.where(s_empty, 0.0, s_se / out_se)
     out = p_out * p_scale + s_out * s_scale
-    # If both sides are empty (max_lse == -inf) the scales are 0/0 = NaN; emit
-    # zeros rather than NaN.
-    out = tl.where(max_lse == float("-inf"), 0.0, out)
 
     if USE_FP8:
         out = out * (1.0 / tl.load(output_scale))
